@@ -114,8 +114,31 @@ else
   fail "--check ejecutó mutaciones: $(cat "$log")"
 fi
 
-# 2. Modo apply en sandbox
-out_apply="$(PATH="$bin:/usr/bin:/bin" MOCK_PY_SDK="$tmp/py-sdk-installed" bash "$SCRIPT" --root "$root")"
+# 2. Modo --root aislado (por defecto): NO llama mutadores globales del host
+out_iso="$(PATH="$bin:/usr/bin:/bin" MOCK_PY_SDK="$tmp/py-sdk-installed" bash "$SCRIPT" --root "$root")"
+assert_contains "--root omite archlinux-java set" "$out_iso" 'se omite archlinux-java set'
+assert_contains "--root omite groupadd" "$out_iso" 'se omite groupadd'
+assert_contains "--root omite usermod" "$out_iso" 'se omite usermod'
+assert_contains "--root omite pip" "$out_iso" 'se omite pip'
+assert_not_contains "--root no llama archlinux-java set" "$log" 'archlinux-java set'
+assert_not_contains "--root no llama groupadd" "$log" 'groupadd'
+assert_not_contains "--root no llama usermod" "$log" 'usermod'
+assert_not_contains "--root no llama pip" "$log" 'pip install'
+assert_contains "--root sí aprovisiona sdkmanager dentro del prefijo" "$(cat "$log")" "sdkmanager --sdk_root=$root/opt/android-sdk"
+if [[ -L "$root/usr/local/bin/google-chrome" && "$(readlink "$root/usr/local/bin/google-chrome")" == "/usr/bin/google-chrome-stable" ]]; then
+  pass "--root sí crea symlink global de google-chrome dentro del prefijo"
+else
+  fail "symlink google-chrome ausente o incorrecto"
+fi
+
+# 3. Modo completo con mocks explícitos y flags CLI (--java, --sdk-root, --components, --chrome-link)
+: >"$log"
+rm -f "$root/usr/local/bin/google-chrome"
+rm -rf "$root/opt/android-sdk/platforms" "$root/opt/android-sdk/build-tools"
+out_apply="$(GOOGLE_DEV_ALLOW_HOST_CMDS_IN_SANDBOX=1 PATH="$bin:/usr/bin:/bin" MOCK_PY_SDK="$tmp/py-sdk-installed" \
+  bash "$SCRIPT" --root "$root" --java java-21-openjdk --sdk-root /opt/android-sdk \
+  --components "platform-tools,platforms;android-35,build-tools;35.0.0" \
+  --chrome-link /usr/local/bin/google-chrome)"
 assert_contains "configura Java 21" "$(cat "$log")" 'archlinux-java set java-21-openjdk'
 assert_contains "crea grupo adbusers" "$(cat "$log")" 'groupadd -r adbusers'
 assert_contains "añade alice a kvm,adbusers" "$(cat "$log")" 'usermod -aG kvm,adbusers alice'
@@ -123,11 +146,6 @@ assert_contains "añade bob a kvm,adbusers" "$(cat "$log")" 'usermod -aG kvm,adb
 assert_not_contains "no añade root a grupos" "$log" 'usermod .*root'
 assert_contains "aprovisiona android-35 con sdkmanager" "$(cat "$log")" "sdkmanager --sdk_root=$root/opt/android-sdk"
 assert_contains "instala Python SDK vía pip" "$(cat "$log")" 'pip install --break-system-packages --quiet google-antigravity'
-if [[ -L "$root/usr/local/bin/google-chrome" && "$(readlink "$root/usr/local/bin/google-chrome")" == "/usr/bin/google-chrome-stable" ]]; then
-  pass "crea symlink global de google-chrome en sandbox"
-else
-  fail "symlink google-chrome ausente o incorrecto"
-fi
 assert_contains "reporta KVM disponible en apply" "$out_apply" 'KVM disponible'
 
 printf 'test-google-dev-setup: %d ok, %d fallas\n' "$PASS" "$FAIL"
