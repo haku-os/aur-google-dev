@@ -1,0 +1,23 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalar shellcheck
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck acl
+      - name: Verificar sintaxis y pruebas
+        run: |
+          make check
+          make test
+          stage="$(mktemp -d)"
+          make DESTDIR="$stage" install
+          test -x "$stage/usr/bin/google-dev-setup"
+          test -x "$stage/usr/bin/rf-android-backup"
+          rm -rf "$stage"
