@@ -5,18 +5,27 @@ set -Eeuo pipefail
 
 ROOT_PREFIX="/"
 CHECK_ONLY=0
+DEFAULT_JAVA="java-21-openjdk"
+SDK_SUBPATH="opt/android-sdk"
 SDK_COMPONENTS=("platform-tools" "platforms;android-35" "build-tools;35.0.0")
+CHROME_LINK_SUBPATH="usr/local/bin/google-chrome"
 WARNINGS=0
 
 usage() {
   cat <<'EOF'
 Uso:
   google-dev-setup [--root <prefijo>] [--check]
+                   [--java <jvm>] [--sdk-root <ruta>]
+                   [--components <c1,c2,...>] [--chrome-link <ruta>]
 
 Opciones:
-  --root <prefijo>  Prefijo raíz para pruebas aisladas en sandbox (por defecto: /)
-  --check           Modo diagnóstico de solo lectura; no modifica el sistema
-  -h, --help        Muestra esta ayuda
+  --root <prefijo>       Prefijo raíz para pruebas aisladas en sandbox (por defecto: /)
+  --check                Modo diagnóstico de solo lectura; no modifica el sistema
+  --java <jvm>           JVM por defecto para archlinux-java (default: java-21-openjdk)
+  --sdk-root <ruta>      Ruta del Android SDK relativa al prefijo (default: /opt/android-sdk)
+  --components <lista>   Componentes sdkmanager separados por coma
+  --chrome-link <ruta>   Ruta del symlink global de Chrome (default: /usr/local/bin/google-chrome)
+  -h, --help             Muestra esta ayuda
 EOF
 }
 
@@ -34,8 +43,22 @@ path_join() {
   fi
 }
 
+is_sandbox() {
+  [[ "$ROOT_PREFIX" != "/" ]]
+}
+
+# En sandbox (--root != /), nunca se invocan mutadores globales del host
+# (archlinux-java set, groupadd, usermod, pip) salvo que un test active
+# explícitamente GOOGLE_DEV_ALLOW_HOST_CMDS_IN_SANDBOX=1 contra binarios en PATH.
+can_mutate_host() {
+  if ! is_sandbox; then
+    return 0
+  fi
+  [[ "${GOOGLE_DEV_ALLOW_HOST_CMDS_IN_SANDBOX:-0}" == "1" ]]
+}
+
 run_root() {
-  if [[ "$ROOT_PREFIX" != "/" || "$EUID" -eq 0 ]]; then
+  if is_sandbox || [[ "$EUID" -eq 0 ]]; then
     "$@"
   elif command -v sudo >/dev/null 2>&1; then
     sudo "$@"
@@ -45,8 +68,8 @@ run_root() {
 }
 
 step_java() {
-  local java21_dir
-  java21_dir="$(path_join "usr/lib/jvm/java-21-openjdk")"
+  local java_dir
+  java_dir="$(path_join "usr/lib/jvm/${DEFAULT_JAVA}")"
 
   if ! command -v archlinux-java >/dev/null 2>&1; then
     log_warn "archlinux-java no está disponible; se omite configuración de JVM"
@@ -55,25 +78,30 @@ step_java() {
 
   local current
   current="$(archlinux-java get 2>/dev/null || true)"
-  if [[ "$current" == "java-21-openjdk" ]]; then
-    log_ok "Java por defecto: java-21-openjdk"
+  if [[ "$current" == "$DEFAULT_JAVA" ]]; then
+    log_ok "Java por defecto: $DEFAULT_JAVA"
     return 0
   fi
 
-  if [[ ! -d "$java21_dir" ]]; then
-    log_warn "java-21-openjdk no está instalado en $java21_dir (actual: ${current:-ninguno})"
+  if [[ ! -d "$java_dir" ]]; then
+    log_warn "$DEFAULT_JAVA no está instalado en $java_dir (actual: ${current:-ninguno})"
     return 0
   fi
 
   if [[ "$CHECK_ONLY" -eq 1 ]]; then
-    log_warn "Java por defecto es '${current:-ninguno}' (esperado: java-21-openjdk)"
+    log_warn "Java por defecto es '${current:-ninguno}' (esperado: $DEFAULT_JAVA)"
     return 0
   fi
 
-  if run_root archlinux-java set java-21-openjdk; then
-    log_ok "Java por defecto configurado en java-21-openjdk"
+  if ! can_mutate_host; then
+    log_skip "sandbox (--root=$ROOT_PREFIX): se omite archlinux-java set $DEFAULT_JAVA"
+    return 0
+  fi
+
+  if run_root archlinux-java set "$DEFAULT_JAVA"; then
+    log_ok "Java por defecto configurado en $DEFAULT_JAVA"
   else
-    log_warn "No se pudo fijar java-21-openjdk como JVM por defecto"
+    log_warn "No se pudo fijar $DEFAULT_JAVA como JVM por defecto"
   fi
 }
 
@@ -92,7 +120,7 @@ wheel_nonroot_users() {
 
 user_in_group() {
   local user="$1" group="$2"
-  if command -v id >/dev/null 2>&1 && [[ "$ROOT_PREFIX" == "/" ]]; then
+  if command -v id >/dev/null 2>&1 && ! is_sandbox; then
     id -nG "$user" 2>/dev/null | tr ' ' '\n' | grep -Fxq "$group"
   else
     getent group "$group" 2>/dev/null | cut -d: -f4 | tr ',' '\n' | grep -Fxq "$user"
@@ -108,6 +136,8 @@ step_groups() {
   if [[ "$has_adbusers" -eq 0 ]]; then
     if [[ "$CHECK_ONLY" -eq 1 ]]; then
       log_warn "Falta el grupo del sistema 'adbusers'"
+    elif ! can_mutate_host; then
+      log_skip "sandbox (--root=$ROOT_PREFIX): se omite groupadd -r adbusers"
     elif command -v groupadd >/dev/null 2>&1; then
       if run_root groupadd -r adbusers; then
         log_ok "Grupo 'adbusers' creado"
@@ -137,6 +167,8 @@ step_groups() {
     joined="$(IFS=,; printf '%s' "${missing_groups[*]}")"
     if [[ "$CHECK_ONLY" -eq 1 ]]; then
       log_warn "Usuario '$user' sin grupo(s): $joined"
+    elif ! can_mutate_host; then
+      log_skip "sandbox (--root=$ROOT_PREFIX): se omite usermod -aG $joined $user"
     elif command -v usermod >/dev/null 2>&1; then
       if run_root usermod -aG "$joined" "$user"; then
         log_ok "Usuario '$user' añadido a: $joined"
@@ -151,7 +183,7 @@ step_groups() {
 
 step_android_sdk() {
   local sdk_root sdkmanager
-  sdk_root="$(path_join "opt/android-sdk")"
+  sdk_root="$(path_join "$SDK_SUBPATH")"
   sdkmanager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
 
   if [[ ! -d "$sdk_root" ]]; then
@@ -164,17 +196,26 @@ step_android_sdk() {
     return 0
   fi
 
-  local ok_platform=0 ok_bt=0
-  [[ -d "$sdk_root/platforms/android-35" ]] && ok_platform=1
-  [[ -d "$sdk_root/build-tools/35.0.0" ]] && ok_bt=1
+  local missing=0 comp dir_path
+  for comp in "${SDK_COMPONENTS[@]}"; do
+    case "$comp" in
+      platform-tools) dir_path="$sdk_root/platform-tools" ;;
+      *\;*)           dir_path="$sdk_root/${comp//;//}" ;;
+      *)              dir_path="$sdk_root/$comp" ;;
+    esac
+    if [[ ! -d "$dir_path" ]]; then
+      missing=1
+      break
+    fi
+  done
 
-  if [[ "$ok_platform" -eq 1 && "$ok_bt" -eq 1 ]]; then
-    log_ok "Android SDK base presente en $sdk_root (android-35, build-tools 35.0.0)"
+  if [[ "$missing" -eq 0 ]]; then
+    log_ok "Android SDK base presente en $sdk_root (${SDK_COMPONENTS[*]})"
     return 0
   fi
 
   if [[ "$CHECK_ONLY" -eq 1 ]]; then
-    log_warn "Faltan componentes base en $sdk_root (android-35=$ok_platform, build-tools=$ok_bt)"
+    log_warn "Faltan componentes base en $sdk_root (${SDK_COMPONENTS[*]})"
     return 0
   fi
 
@@ -189,7 +230,7 @@ step_android_sdk() {
 step_chrome_link() {
   local chrome_bin chrome_link
   chrome_bin="$(path_join "usr/bin/google-chrome-stable")"
-  chrome_link="$(path_join "usr/local/bin/google-chrome")"
+  chrome_link="$(path_join "$CHROME_LINK_SUBPATH")"
 
   if [[ ! -e "$chrome_bin" ]]; then
     log_skip "google-chrome-stable no instalado en $chrome_bin"
@@ -223,7 +264,12 @@ step_python_sdk() {
   fi
 
   if [[ "$CHECK_ONLY" -eq 1 ]]; then
-    log_warn "Python SDK google-antigravity no está instalado"
+    log_skip "Python SDK google-antigravity no está instalado (opcional)"
+    return 0
+  fi
+
+  if ! can_mutate_host; then
+    log_skip "sandbox (--root=$ROOT_PREFIX): se omite pip install google-antigravity"
     return 0
   fi
 
@@ -231,10 +277,10 @@ step_python_sdk() {
     if run_root pip install --break-system-packages --quiet google-antigravity >/dev/null 2>&1; then
       log_ok "Python SDK google-antigravity instalado vía pip"
     else
-      log_warn "No se pudo instalar google-antigravity vía pip"
+      log_warn "No se pudo instalar google-antigravity vía pip (opcional)"
     fi
   else
-    log_warn "pip no disponible; instala google-antigravity manualmente si lo necesitas"
+    log_skip "pip no disponible (opcional); instala python-pip si necesitás google-antigravity"
   fi
 }
 
@@ -259,6 +305,26 @@ parse_args() {
       --check)
         CHECK_ONLY=1
         shift
+        ;;
+      --java)
+        [[ $# -ge 2 ]] || { echo "Error: falta argumento para --java" >&2; exit 2; }
+        DEFAULT_JAVA="$2"
+        shift 2
+        ;;
+      --sdk-root)
+        [[ $# -ge 2 ]] || { echo "Error: falta argumento para --sdk-root" >&2; exit 2; }
+        SDK_SUBPATH="${2#/}"
+        shift 2
+        ;;
+      --components)
+        [[ $# -ge 2 ]] || { echo "Error: falta argumento para --components" >&2; exit 2; }
+        IFS=',' read -r -a SDK_COMPONENTS <<<"$2"
+        shift 2
+        ;;
+      --chrome-link)
+        [[ $# -ge 2 ]] || { echo "Error: falta argumento para --chrome-link" >&2; exit 2; }
+        CHROME_LINK_SUBPATH="${2#/}"
+        shift 2
         ;;
       -h|--help)
         usage
