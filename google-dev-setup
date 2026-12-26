@@ -1,0 +1,286 @@
+#!/usr/bin/env bash
+# google-dev-setup — Configuración idempotente del sistema para la Suite Google Dev.
+# No duplica el catálogo de paquetes de terceros ni crea/repara carpetas /z* o /opt/android-sdk.
+set -Eeuo pipefail
+
+ROOT_PREFIX="/"
+CHECK_ONLY=0
+SDK_COMPONENTS=("platform-tools" "platforms;android-35" "build-tools;35.0.0")
+WARNINGS=0
+
+usage() {
+  cat <<'EOF'
+Uso:
+  google-dev-setup [--root <prefijo>] [--check]
+
+Opciones:
+  --root <prefijo>  Prefijo raíz para pruebas aisladas en sandbox (por defecto: /)
+  --check           Modo diagnóstico de solo lectura; no modifica el sistema
+  -h, --help        Muestra esta ayuda
+EOF
+}
+
+log_ok()   { printf '[OK]   %s\n' "$1"; }
+log_skip() { printf '[SKIP] %s\n' "$1"; }
+log_warn() { printf '[WARN] %s\n' "$1"; WARNINGS=$((WARNINGS + 1)); }
+log_info() { printf '[INFO] %s\n' "$1"; }
+
+path_join() {
+  local rel="${1#/}"
+  if [[ "$ROOT_PREFIX" == "/" ]]; then
+    printf '/%s\n' "$rel"
+  else
+    printf '%s/%s\n' "${ROOT_PREFIX%/}" "$rel"
+  fi
+}
+
+run_root() {
+  if [[ "$ROOT_PREFIX" != "/" || "$EUID" -eq 0 ]]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo "$@"
+  else
+    "$@"
+  fi
+}
+
+step_java() {
+  local java21_dir
+  java21_dir="$(path_join "usr/lib/jvm/java-21-openjdk")"
+
+  if ! command -v archlinux-java >/dev/null 2>&1; then
+    log_warn "archlinux-java no está disponible; se omite configuración de JVM"
+    return 0
+  fi
+
+  local current
+  current="$(archlinux-java get 2>/dev/null || true)"
+  if [[ "$current" == "java-21-openjdk" ]]; then
+    log_ok "Java por defecto: java-21-openjdk"
+    return 0
+  fi
+
+  if [[ ! -d "$java21_dir" ]]; then
+    log_warn "java-21-openjdk no está instalado en $java21_dir (actual: ${current:-ninguno})"
+    return 0
+  fi
+
+  if [[ "$CHECK_ONLY" -eq 1 ]]; then
+    log_warn "Java por defecto es '${current:-ninguno}' (esperado: java-21-openjdk)"
+    return 0
+  fi
+
+  if run_root archlinux-java set java-21-openjdk; then
+    log_ok "Java por defecto configurado en java-21-openjdk"
+  else
+    log_warn "No se pudo fijar java-21-openjdk como JVM por defecto"
+  fi
+}
+
+wheel_nonroot_users() {
+  if ! command -v getent >/dev/null 2>&1; then
+    return 0
+  fi
+  local members user
+  members="$(getent group wheel 2>/dev/null | cut -d: -f4 || true)"
+  [[ -n "$members" ]] || return 0
+  local IFS=','
+  for user in $members; do
+    [[ -n "$user" && "$user" != "root" ]] && printf '%s\n' "$user"
+  done
+}
+
+user_in_group() {
+  local user="$1" group="$2"
+  if command -v id >/dev/null 2>&1 && [[ "$ROOT_PREFIX" == "/" ]]; then
+    id -nG "$user" 2>/dev/null | tr ' ' '\n' | grep -Fxq "$group"
+  else
+    getent group "$group" 2>/dev/null | cut -d: -f4 | tr ',' '\n' | grep -Fxq "$user"
+  fi
+}
+
+step_groups() {
+  local has_adbusers=0
+  if command -v getent >/dev/null 2>&1 && getent group adbusers >/dev/null 2>&1; then
+    has_adbusers=1
+  fi
+
+  if [[ "$has_adbusers" -eq 0 ]]; then
+    if [[ "$CHECK_ONLY" -eq 1 ]]; then
+      log_warn "Falta el grupo del sistema 'adbusers'"
+    elif command -v groupadd >/dev/null 2>&1; then
+      if run_root groupadd -r adbusers; then
+        log_ok "Grupo 'adbusers' creado"
+      else
+        log_warn "No se pudo crear grupo 'adbusers'"
+      fi
+    else
+      log_warn "groupadd no disponible; no se pudo crear 'adbusers'"
+    fi
+  else
+    log_ok "Grupo 'adbusers' presente"
+  fi
+
+  local user missing_groups
+  while IFS= read -r user; do
+    [[ -n "$user" ]] || continue
+    missing_groups=()
+    user_in_group "$user" kvm || missing_groups+=("kvm")
+    user_in_group "$user" adbusers || missing_groups+=("adbusers")
+
+    if [[ ${#missing_groups[@]} -eq 0 ]]; then
+      log_ok "Usuario '$user' en grupos kvm,adbusers"
+      continue
+    fi
+
+    local joined
+    joined="$(IFS=,; printf '%s' "${missing_groups[*]}")"
+    if [[ "$CHECK_ONLY" -eq 1 ]]; then
+      log_warn "Usuario '$user' sin grupo(s): $joined"
+    elif command -v usermod >/dev/null 2>&1; then
+      if run_root usermod -aG "$joined" "$user"; then
+        log_ok "Usuario '$user' añadido a: $joined"
+      else
+        log_warn "No se pudo añadir '$user' a: $joined"
+      fi
+    else
+      log_warn "usermod no disponible; '$user' requiere grupos: $joined"
+    fi
+  done < <(wheel_nonroot_users)
+}
+
+step_android_sdk() {
+  local sdk_root sdkmanager
+  sdk_root="$(path_join "opt/android-sdk")"
+  sdkmanager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+
+  if [[ ! -d "$sdk_root" ]]; then
+    log_warn "No existe $sdk_root (lo crea el dúo de carpetas compartidas)"
+    return 0
+  fi
+
+  if [[ ! -x "$sdkmanager" ]]; then
+    log_warn "sdkmanager no disponible en $sdkmanager"
+    return 0
+  fi
+
+  local ok_platform=0 ok_bt=0
+  [[ -d "$sdk_root/platforms/android-35" ]] && ok_platform=1
+  [[ -d "$sdk_root/build-tools/35.0.0" ]] && ok_bt=1
+
+  if [[ "$ok_platform" -eq 1 && "$ok_bt" -eq 1 ]]; then
+    log_ok "Android SDK base presente en $sdk_root (android-35, build-tools 35.0.0)"
+    return 0
+  fi
+
+  if [[ "$CHECK_ONLY" -eq 1 ]]; then
+    log_warn "Faltan componentes base en $sdk_root (android-35=$ok_platform, build-tools=$ok_bt)"
+    return 0
+  fi
+
+  log_info "Aprovisionando componentes base de Android SDK en $sdk_root..."
+  if (yes || true) | "$sdkmanager" --sdk_root="$sdk_root" "${SDK_COMPONENTS[@]}" >/dev/null; then
+    log_ok "Componentes base de Android SDK instalados en $sdk_root"
+  else
+    log_warn "sdkmanager falló al aprovisionar $sdk_root"
+  fi
+}
+
+step_chrome_link() {
+  local chrome_bin chrome_link
+  chrome_bin="$(path_join "usr/bin/google-chrome-stable")"
+  chrome_link="$(path_join "usr/local/bin/google-chrome")"
+
+  if [[ ! -e "$chrome_bin" ]]; then
+    log_skip "google-chrome-stable no instalado en $chrome_bin"
+    return 0
+  fi
+
+  if [[ -L "$chrome_link" && "$(readlink "$chrome_link")" == "/usr/bin/google-chrome-stable" ]]; then
+    log_ok "Symlink $chrome_link -> /usr/bin/google-chrome-stable"
+    return 0
+  fi
+
+  if [[ "$CHECK_ONLY" -eq 1 ]]; then
+    log_warn "Falta symlink $chrome_link -> /usr/bin/google-chrome-stable"
+    return 0
+  fi
+
+  run_root mkdir -p "$(dirname "$chrome_link")"
+  run_root ln -sfn /usr/bin/google-chrome-stable "$chrome_link"
+  log_ok "Symlink creado: $chrome_link -> /usr/bin/google-chrome-stable"
+}
+
+step_python_sdk() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    log_warn "python3 no disponible; se omite verificación de google-antigravity"
+    return 0
+  fi
+
+  if python3 -c "import google.antigravity" >/dev/null 2>&1; then
+    log_ok "Python SDK google.antigravity disponible"
+    return 0
+  fi
+
+  if [[ "$CHECK_ONLY" -eq 1 ]]; then
+    log_warn "Python SDK google-antigravity no está instalado"
+    return 0
+  fi
+
+  if command -v pip >/dev/null 2>&1; then
+    if run_root pip install --break-system-packages --quiet google-antigravity >/dev/null 2>&1; then
+      log_ok "Python SDK google-antigravity instalado vía pip"
+    else
+      log_warn "No se pudo instalar google-antigravity vía pip"
+    fi
+  else
+    log_warn "pip no disponible; instala google-antigravity manualmente si lo necesitas"
+  fi
+}
+
+step_kvm() {
+  local kvm_dev
+  kvm_dev="$(path_join "dev/kvm")"
+  if [[ -e "$kvm_dev" ]]; then
+    log_ok "Aceleración KVM disponible ($kvm_dev)"
+  else
+    log_warn "No se detectó $kvm_dev (habilita VT-x/AMD-V para emuladores AVD)"
+  fi
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --root)
+        [[ $# -ge 2 ]] || { echo "Error: falta argumento para --root" >&2; exit 2; }
+        ROOT_PREFIX="$2"
+        shift 2
+        ;;
+      --check)
+        CHECK_ONLY=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        echo "Error: opción desconocida '$1'" >&2
+        usage >&2
+        exit 2
+        ;;
+    esac
+  done
+}
+
+main() {
+  parse_args "$@"
+  step_java
+  step_groups
+  step_android_sdk
+  step_chrome_link
+  step_python_sdk
+  step_kvm
+}
+
+main "$@"
