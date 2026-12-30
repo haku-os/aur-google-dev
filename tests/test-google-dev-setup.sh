@@ -148,5 +148,17 @@ assert_contains "aprovisiona android-35 con sdkmanager" "$(cat "$log")" "sdkmana
 assert_contains "instala Python SDK vía pip" "$(cat "$log")" 'pip install --break-system-packages --quiet google-antigravity'
 assert_contains "reporta KVM disponible en apply" "$out_apply" 'KVM disponible'
 
+# 4. Preserva wrapper ejecutable existente (ej. chrome-flags.conf) sin pisarlo
+rm -f "$root/usr/local/bin/google-chrome"
+printf '#!/bin/bash\nexec /opt/google/chrome/google-chrome "$@"\n' >"$root/usr/local/bin/google-chrome"
+chmod 0755 "$root/usr/local/bin/google-chrome"
+out_wrap="$(PATH="$bin:/usr/bin:/bin" MOCK_PY_SDK="$tmp/py-sdk-installed" bash "$SCRIPT" --root "$root")"
+assert_contains "preserva wrapper chrome existente" "$out_wrap" 'Wrapper existente .* \(se preserva\)'
+if [[ -f "$root/usr/local/bin/google-chrome" && ! -L "$root/usr/local/bin/google-chrome" ]]; then
+  pass "wrapper chrome sigue siendo archivo regular"
+else
+  fail "wrapper chrome fue sobrescrito por symlink"
+fi
+
 printf 'test-google-dev-setup: %d ok, %d fallas\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

@@ -242,6 +242,11 @@ step_chrome_link() {
     return 0
   fi
 
+  if [[ -f "$chrome_link" && ! -L "$chrome_link" && -x "$chrome_link" ]]; then
+    log_ok "Wrapper existente en $chrome_link (se preserva)"
+    return 0
+  fi
+
   if [[ "$CHECK_ONLY" -eq 1 ]]; then
     log_warn "Falta symlink $chrome_link -> /usr/bin/google-chrome-stable"
     return 0
